@@ -91,14 +91,42 @@ def _module_source(module_name: str) -> bytes:
     return Path(spec.origin).read_bytes()
 
 
-def _resolve(reference: str, registries: dict[str, dict[str, Any]]) -> type | None:
+def _check_registry_hashes(
+    registry: dict[str, Any],
+) -> bool:
+    """Verify every module of one registry entry before any of it is imported.
+
+    A registry's modules import each other (``tokenization_qwen4`` pulls in
+    ``encoding_qwen4`` transitively), so a drifted pin on any single file
+    disqualifies the whole entry: importing one verified module would still
+    execute an unverified one.
+    """
+    for module_file, entry in registry.get("modules", {}).items():
+        try:
+            source = _module_source(entry["module"])
+        except (ImportError, OSError) as exc:
+            logger.warning("Vendored module %s unreadable: %s", entry["module"], exc)
+            return False
+        if hashlib.sha256(source).hexdigest() != entry["sha256"]:
+            logger.warning(
+                "Vendored module %s no longer matches its recorded hash; "
+                "falling back to the repository's own code",
+                entry["module"],
+            )
+            return False
+    return True
+
+
+def _resolve(
+    reference: str, registries: dict[str, dict[str, Any]]
+) -> type | None:
     """Return the vendored class ``reference`` names, or None.
 
     ``reference`` is transformers' ``class_reference``, e.g.
     ``tokenization_qwen4.Qwen4Tokenizer`` or ``repo--other--file.Class``.
-    The module file must hash to the registry's recorded sha256 **before**
-    it is imported, so a drifted or tampered file never executes; the model
-    then falls through to transformers' own gate instead.
+    The whole registry entry must hash-verify (see ``_check_registry_hashes``)
+    **before** anything is imported, so a drifted or tampered file never
+    executes; the model then falls through to transformers' own gate instead.
     """
     module_file, _, class_name = reference.rpartition(".")
     if not module_file or not class_name:
@@ -110,17 +138,7 @@ def _resolve(reference: str, registries: dict[str, dict[str, Any]]) -> type | No
         entry = registry.get("modules", {}).get(module_file + ".py")
         if entry is None:
             continue
-        try:
-            source = _module_source(entry["module"])
-        except (ImportError, OSError) as exc:
-            logger.warning("Vendored module %s unreadable: %s", entry["module"], exc)
-            return None
-        if hashlib.sha256(source).hexdigest() != entry["sha256"]:
-            logger.warning(
-                "Vendored module %s no longer matches its recorded hash; "
-                "falling back to the repository's own code",
-                entry["module"],
-            )
+        if not _check_registry_hashes(registry):
             return None
         module = importlib.import_module(entry["module"])
         cls = getattr(module, class_name, None)
@@ -171,22 +189,33 @@ def apply_vendored_auto_map_patch() -> bool:
 
     registries = _load_registries()
     for model_type, registry in registries.items():
-        config_class = type(
-            f"{model_type}_config",
-            (PreTrainedConfig,),
-            {"model_type": model_type},
-        )
-        # CONFIG_MAPPING is keyed by the model_type string, not the class;
-        # AutoConfig looks the type up by name.
-        CONFIG_MAPPING.register(model_type, config_class, exist_ok=True)
-        for entry in registry.get("tokenizers", []):
-            cls = _resolve(entry["class_reference"], registries)
-            if cls is not None:
-                REGISTERED_TOKENIZER_CLASSES[cls.__name__] = cls
-        for entry in registry.get("processors", []):
-            cls = _resolve(entry["class_reference"], registries)
-            if cls is not None:
-                PROCESSOR_MAPPING.register(config_class, cls, exist_ok=True)
+        # Register under both the base and the _text-suffixed name: model
+        # loading dispatches on model_type after stripsuffix("_text"), but a
+        # checkpoint may declare either spelling, and PROCESSOR_MAPPING is
+        # keyed by the declared type.
+        for registered_type in (model_type, f"{model_type}_text"):
+            # Reuse the config transformers ships natively for the type when
+            # it has one; only unknown types get the minimal stub. Overwriting
+            # a native config would shadow the real class (and its kwargs).
+            if registered_type in CONFIG_MAPPING:
+                config_class = CONFIG_MAPPING[registered_type]
+            else:
+                config_class = type(
+                    f"{registered_type}_config",
+                    (PreTrainedConfig,),
+                    {"model_type": registered_type},
+                )
+                # CONFIG_MAPPING is keyed by the model_type string, not the
+                # class; AutoConfig looks the type up by name.
+                CONFIG_MAPPING.register(registered_type, config_class, exist_ok=True)
+            for entry in registry.get("tokenizers", []):
+                cls = _resolve(entry["class_reference"], registries)
+                if cls is not None:
+                    REGISTERED_TOKENIZER_CLASSES[cls.__name__] = cls
+            for entry in registry.get("processors", []):
+                cls = _resolve(entry["class_reference"], registries)
+                if cls is not None:
+                    PROCESSOR_MAPPING.register(config_class, cls, exist_ok=True)
         logger.info("Registered vendored classes for model type %s", model_type)
 
     _APPLIED = True
